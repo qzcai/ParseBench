@@ -91,6 +91,7 @@ class BenchCLI:
         skip_inference: bool = False,
         test: bool = False,
         dataset: str = "parsebench",
+        evaluation_groups: str | tuple[str, ...] | list[str] | None = None,
     ) -> int:
         """Run end-to-end benchmark: inference -> evaluation -> report.
 
@@ -108,6 +109,7 @@ class BenchCLI:
             skip_inference: Skip inference, only re-evaluate (default: False)
             test: Download and run on the small test dataset (3 files per category)
             dataset: Which dataset: 'parsebench' (default) or a HuggingFace repo id (org/name) in the same layout
+            evaluation_groups: Comma-separated evaluation groups to include in the dashboard.
 
         Example:
             parse-bench run llamaparse_agentic
@@ -130,6 +132,7 @@ class BenchCLI:
             skip_inference=skip_inference,
             test=test,
             dataset=dataset,
+            evaluation_groups=evaluation_groups,
         )
 
     def rescore(

@@ -141,3 +141,77 @@ def test_pipeline_run_auto_download_routing(test_flag: bool, expected_relative: 
     dl_kwargs = mock_dl.call_args.kwargs
     assert dl_kwargs["data_dir"] == expected_relative
     assert dl_kwargs["test"] is test_flag
+
+
+@pytest.mark.parametrize(
+    "inference_group,selected",
+    [("chart", "chart"), ("text", "text_content")],
+)
+def test_selected_evaluation_groups_keep_dashboard_and_ignore_other_groups(
+    tmp_path: Path, inference_group: str, selected: str
+) -> None:
+    from parse_bench.pipeline.cli import PipelineCLI
+
+    output = tmp_path / "pipeline"
+    (output / inference_group).mkdir(parents=True)
+    (output / inference_group / "case.result.json").write_text("{}")
+    with (
+        patch("parse_bench.pipeline.cli.EvaluationCLI") as evaluator,
+        patch("parse_bench.pipeline.cli.AnalysisCLI") as analysis,
+        patch("parse_bench.pipeline.cli.generate_aggregation_report", return_value=output / "dashboard.html") as dashboard,
+        patch("parse_bench.pipeline.cli.generate_leaderboard_report"),
+    ):
+        evaluator.return_value.run.return_value = 0
+        analysis.return_value.generate_report.return_value = 0
+        result = PipelineCLI()._run_multi_group_evaluation(
+            output, tmp_path, "pipeline", False, False, open_report=False,
+            evaluation_groups=selected,
+        )
+    assert result == 0
+    assert evaluator.return_value.run.call_args.kwargs["group"] == selected
+    assert dashboard.call_args.kwargs["groups"] == [selected]
+
+
+def test_selected_group_evaluation_failure_is_not_reported_as_success(tmp_path: Path) -> None:
+    from parse_bench.pipeline.cli import PipelineCLI
+
+    output = tmp_path / "pipeline"
+    (output / "chart").mkdir(parents=True)
+    (output / "chart" / "case.result.json").write_text("{}")
+    with patch("parse_bench.pipeline.cli.EvaluationCLI") as evaluator:
+        evaluator.return_value.run.return_value = 1
+        assert PipelineCLI()._run_multi_group_evaluation(
+            output, tmp_path, "pipeline", False, False, open_report=False,
+            evaluation_groups="chart",
+        ) == 1
+
+
+def test_selected_groups_accept_fire_parsed_tuple(tmp_path: Path) -> None:
+    from parse_bench.pipeline.cli import PipelineCLI
+
+    output = tmp_path / "pipeline"
+    for group in ("chart", "table"):
+        (output / group).mkdir(parents=True)
+        (output / group / "case.result.json").write_text("{}")
+    with (
+        patch("parse_bench.pipeline.cli.EvaluationCLI") as evaluator,
+        patch("parse_bench.pipeline.cli.AnalysisCLI") as analysis,
+        patch("parse_bench.pipeline.cli.generate_aggregation_report", return_value=output / "dashboard.html") as dashboard,
+        patch("parse_bench.pipeline.cli.generate_leaderboard_report"),
+    ):
+        evaluator.return_value.run.return_value = 0
+        analysis.return_value.generate_report.return_value = 0
+        assert PipelineCLI()._run_multi_group_evaluation(
+            output, tmp_path, "pipeline", False, False, open_report=False,
+            evaluation_groups=("chart", "table"),
+        ) == 0
+        assert dashboard.call_args.kwargs["groups"] == ["chart", "table"]
+
+
+def test_public_run_forwards_evaluation_groups() -> None:
+    from parse_bench.cli import BenchCLI
+
+    cli = BenchCLI()
+    with patch.object(cli.pipeline, "run", return_value=0) as run:
+        assert cli.run("dummy", evaluation_groups=("chart", "table")) == 0
+    assert run.call_args.kwargs["evaluation_groups"] == ("chart", "table")

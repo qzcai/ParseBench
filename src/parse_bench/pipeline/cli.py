@@ -61,6 +61,7 @@ class PipelineCLI:
         skip_inference: bool = False,
         test: bool = False,
         dataset: str = "parsebench",
+        evaluation_groups: str | tuple[str, ...] | list[str] | None = None,
     ) -> int:
         """
         Run the full benchmark pipeline: inference -> evaluation -> report -> open browser.
@@ -85,6 +86,7 @@ class PipelineCLI:
             dataset: Which dataset: 'parsebench' (default), 'parsebench-2' (ParseBench 2, scored with the
                 extended scorers into six dimensions and an overall score) or a HuggingFace repo id
                 (org/name) in the ParseBench layout
+            evaluation_groups: Comma-separated evaluation groups to report with the multi-group dashboard.
 
         Returns:
             Exit code (0 for success, non-zero for failure)
@@ -99,6 +101,8 @@ class PipelineCLI:
             parse-bench run llamaparse_agentic --test
         """
         try:
+            if evaluation_groups is not None and (group is not None or file is not None or dataset != "parsebench"):
+                raise ValueError("evaluation_groups is only supported for ParseBench without --group or --file")
             # Handle single file mode
             if file is not None:
                 return self._run_single_file(
@@ -213,6 +217,7 @@ class PipelineCLI:
                     verbose=verbose,
                     force=force,
                     open_report=open_report,
+                    evaluation_groups=evaluation_groups,
                 )
 
         except KeyboardInterrupt:
@@ -416,6 +421,7 @@ class PipelineCLI:
         verbose: bool,
         force: bool,
         open_report: bool = True,
+        evaluation_groups: str | tuple[str, ...] | list[str] | None = None,
     ) -> int:
         """Run per-category evaluation and generate aggregation dashboard.
 
@@ -423,6 +429,15 @@ class PipelineCLI:
         generates per-group detailed reports, then creates an aggregation dashboard.
         """
         groups = _discover_groups(pipeline_output_dir)
+        if evaluation_groups is not None:
+            names = evaluation_groups.split(",") if isinstance(evaluation_groups, str) else evaluation_groups
+            requested = [name.strip() for name in names]
+            if not requested or not all(requested) or len(requested) != len(set(requested)):
+                raise ValueError("evaluation_groups must contain distinct non-empty group names")
+            missing = set(requested) - set(groups)
+            if missing:
+                raise ValueError(f"No inference results for evaluation groups: {', '.join(sorted(missing))}")
+            groups = requested
         if not groups:
             # No groups found - fall back to single evaluation
             print("No category groups found, running single evaluation")
@@ -434,7 +449,7 @@ class PipelineCLI:
                 open_report=open_report,
             )
 
-        if len(groups) == 1:
+        if len(groups) == 1 and evaluation_groups is None:
             # Single group - run as single evaluation with report at pipeline root
             print(f"Single group found: {groups[0]}")
             return self._run_evaluation_and_report(
@@ -473,6 +488,8 @@ class PipelineCLI:
 
             if exit_code != 0:
                 print(f"\nEvaluation failed for group '{g}' with exit code {exit_code}", file=sys.stderr)
+                if evaluation_groups is not None:
+                    return exit_code
                 # Continue with other groups
 
             # Generate detailed report for this group
@@ -487,6 +504,8 @@ class PipelineCLI:
 
             if exit_code != 0:
                 print(f"\nReport generation failed for group '{g}'", file=sys.stderr)
+                if evaluation_groups is not None:
+                    return exit_code
 
         # Generate aggregation dashboard
         print("\n" + "=" * 60)
