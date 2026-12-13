@@ -17,7 +17,8 @@ Auth/config (env var or ``base_config`` key):
   * ``AZURE_CONTENT_UNDERSTANDING_KEY`` / ``api_key`` (``AzureKeyCredential``)
   * ``AZURE_CONTENT_UNDERSTANDING_ENDPOINT`` / ``endpoint``
   * ``AZURE_CONTENT_UNDERSTANDING_ANALYZER_ID`` / ``analyzer_id``
-  * ``api_version`` (default ``2025-11-01``)
+  * ``AZURE_CONTENT_UNDERSTANDING_API_VERSION`` / ``api_version``
+    (environment overrides config; default ``2025-11-01``)
 """
 
 from __future__ import annotations
@@ -113,7 +114,8 @@ class AzureContentUnderstandingProvider(Provider):
               (defaults to ``AZURE_CONTENT_UNDERSTANDING_KEY`` env var)
             - ``endpoint``: Content Understanding endpoint URL
               (defaults to ``AZURE_CONTENT_UNDERSTANDING_ENDPOINT`` env var)
-            - ``api_version``: REST API version (default: ``2025-11-01``)
+            - ``api_version``: REST API version (default: ``2025-11-01``);
+              ``AZURE_CONTENT_UNDERSTANDING_API_VERSION`` overrides this value.
             - ``analyzer_id``: Analyzer to use (defaults to
               ``AZURE_CONTENT_UNDERSTANDING_ANALYZER_ID``)
         """
@@ -136,7 +138,9 @@ class AzureContentUnderstandingProvider(Provider):
                 "or pass endpoint in base_config."
             )
 
-        self._api_version = self.base_config.get("api_version", _DEFAULT_API_VERSION)
+        self._api_version = os.getenv("AZURE_CONTENT_UNDERSTANDING_API_VERSION") or self.base_config.get(
+            "api_version", _DEFAULT_API_VERSION
+        )
         self._analyzer_id = self.base_config.get("analyzer_id") or os.getenv("AZURE_CONTENT_UNDERSTANDING_ANALYZER_ID")
         if not self._analyzer_id:
             raise ProviderConfigError(
