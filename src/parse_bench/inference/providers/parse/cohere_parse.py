@@ -16,6 +16,7 @@ for GriTS/TEDS scoring. When visual-element blocks carry bounding boxes,
 
 import base64
 import io
+import math
 import os
 import re
 import time
@@ -52,6 +53,9 @@ from parse_bench.schemas.product import ProductType
 _PRODUCTION_URL = "https://api.cohere.com/v2/parse"
 
 _SUPPORTED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".tiff", ".bmp", ".jfif"}
+
+# Cohere Parse enforces a 50M decoded pixel limit per page image.
+_MAX_DECODED_PIXELS = 50_000_000
 
 # Cohere Parse emits VE bounding-box coordinates on a normalized 0–1000 grid,
 # not in image pixels.
@@ -318,13 +322,26 @@ class CohereParseProvider(Provider):
     # Rendering
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _cap_image_pixels(image: Image.Image) -> Image.Image:
+        pixels = image.width * image.height
+        if pixels <= _MAX_DECODED_PIXELS:
+            return image
+        scale = math.sqrt(_MAX_DECODED_PIXELS / pixels)
+        width = max(1, int(image.width * scale))
+        height = max(1, int(image.height * scale))
+        while width * height > _MAX_DECODED_PIXELS:
+            width = max(1, width - 1)
+            height = max(1, height - 1)
+        return image.resize((width, height), Image.Resampling.LANCZOS)
+
     def _render_pages(self, file_path: Path) -> list[Image.Image]:
         suffix = file_path.suffix.lower()
         if suffix == ".pdf":
             images = self._render_pdf(file_path)
         else:
             try:
-                images = [Image.open(file_path).convert("RGB")]
+                images = [self._cap_image_pixels(Image.open(file_path).convert("RGB"))]
             except Exception as e:
                 raise ProviderPermanentError(f"Unreadable image ({type(e).__name__}): {file_path}") from e
         return images[: self._max_pages]
@@ -338,11 +355,16 @@ class CohereParseProvider(Provider):
         if fitz is not None:
             try:
                 images: list[Image.Image] = []
-                zoom = 150 / 72.0
+                base_zoom = 150 / 72.0
                 with fitz.open(str(file_path)) as doc:
                     for page in doc:
+                        zoom = base_zoom
+                        est_pixels = (page.rect.width * zoom) * (page.rect.height * zoom)
+                        if est_pixels > _MAX_DECODED_PIXELS:
+                            zoom *= math.sqrt(_MAX_DECODED_PIXELS / est_pixels) * 0.999
                         pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-                        images.append(Image.frombytes("RGB", (pix.width, pix.height), pix.samples))
+                        image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+                        images.append(self._cap_image_pixels(image))
                 return images
             except Exception as e:
                 raise ProviderPermanentError(f"Unreadable PDF ({type(e).__name__}): {file_path}") from e
@@ -352,7 +374,7 @@ class CohereParseProvider(Provider):
         except ImportError as e:
             raise ProviderConfigError("Install pymupdf or pdf2image to rasterize PDFs.") from e
         try:
-            return convert_from_path(str(file_path), dpi=150)
+            return [self._cap_image_pixels(image.convert("RGB")) for image in convert_from_path(str(file_path), dpi=150)]
         except Exception as e:
             raise ProviderPermanentError(f"Failed to convert PDF to images: {e}") from e
 
@@ -385,20 +407,26 @@ class CohereParseProvider(Provider):
             headers["azureml-model-group"] = self._model_group
 
         resp = None
-        for attempt in range(self._rate_limit_retries + 1):
+        refreshed_auth = False
+        attempt = 0
+        while True:
             token = self._api_key
             if self._credential is not None:
                 try:
                     token = self._credential.get_token("https://ml.azure.com/.default").token
                 except Exception as e:
                     raise ProviderConfigError("Cohere Entra authentication failed; check your Azure login.") from e
-            headers["Authorization"] = f"Bearer {token}"
+            request_headers = {**headers, "Authorization": f"Bearer {token}"}
             try:
-                resp = client.post(self._base_url, json=payload, headers=headers)
+                resp = client.post(self._base_url, json=payload, headers=request_headers)
             except httpx.TimeoutException as e:
                 raise ProviderTransientError(f"Cohere parse request timed out: {e}") from e
             except httpx.TransportError as e:
                 raise ProviderTransientError(f"Cohere parse connection error: {e}") from e
+
+            if resp.status_code == 401 and self._credential is not None and not refreshed_auth:
+                refreshed_auth = True
+                continue
 
             if resp.status_code == 429 or resp.status_code >= 500:
                 if attempt < self._rate_limit_retries:
@@ -410,6 +438,7 @@ class CohereParseProvider(Provider):
                     if wait <= 0:
                         wait = self._rate_limit_base_wait * (2.0**attempt)
                     time.sleep(min(wait, self._rate_limit_max_wait))
+                    attempt += 1
                     continue
                 if resp.status_code == 429:
                     raise ProviderRateLimitError(

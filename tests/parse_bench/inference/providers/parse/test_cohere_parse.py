@@ -166,6 +166,50 @@ class CohereParseTests(unittest.TestCase):
             provider._parse_page(client, Image.new("RGB", (1, 1)))
             self.assertEqual(cli_credential.return_value.get_token.call_count, 2)
 
+    def test_401_refreshes_entra_token_once(self):
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "COHERE_AUTH_MODE": "azure_cli",
+                    "COHERE_API_ENDPOINT": "https://example.test/v2/parse",
+                },
+                clear=True,
+            ),
+            patch("azure.identity.AzureCliCredential") as cli_credential,
+        ):
+            cli_credential.return_value.get_token.side_effect = [Mock(token="expired"), Mock(token="fresh")]
+            provider = CohereParseProvider("cohere_parse")
+            client = Mock()
+            client.post.side_effect = [
+                httpx.Response(401, text="expired"),
+                httpx.Response(200, json={"pages": [{"raw_generation": "ok"}]}),
+            ]
+            text, _ = provider._parse_page(client, Image.new("RGB", (1, 1)))
+            self.assertEqual(text, "ok")
+            self.assertEqual(cli_credential.return_value.get_token.call_count, 2)
+            self.assertEqual(
+                [call.kwargs["headers"]["Authorization"] for call in client.post.call_args_list],
+                ["Bearer expired", "Bearer fresh"],
+            )
+
+    def test_oversized_pdf_is_proportionally_capped_below_pixel_limit(self):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"COHERE_API_KEY": "test-key"}, clear=True),
+        ):
+            path = Path(directory) / "oversized.pdf"
+            with fitz.open() as pdf:
+                # At 150 DPI this would be 8000 x 8000 = 64,000,000 pixels (> 50M).
+                pdf.new_page(width=3840, height=3840)
+                pdf.save(path)
+            provider = CohereParseProvider("cohere_parse")
+            images = provider._render_pages(path)
+            self.assertEqual(len(images), 1)
+            width, height = images[0].size
+            self.assertLessEqual(width * height, 50_000_000)
+            self.assertAlmostEqual(width / height, 1.0, places=2)
+
     def test_missing_endpoint_and_invalid_auth_fail_early(self):
         for environment, message in [
             ({"COHERE_AUTH_MODE": "default"}, "COHERE_API_ENDPOINT"),
