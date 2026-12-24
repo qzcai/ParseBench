@@ -3,7 +3,7 @@
 This provider calls Cohere's hosted parse endpoint
 (``POST https://api.cohere.com/v2/parse``) with the parse-v5.0 model.
 Each page is rendered to an image and sent as a base64 ``data:`` URI with
-``output_format: "raw_generation"``.
+``output_format: "raw_generation"`` (or ``"markdown"`` for the Markdown pipeline).
 
 Output
 ------
@@ -271,6 +271,8 @@ class CohereParseProvider(Provider):
         Cap on pages sent per document (default 50).
     timeout : int
         HTTP request timeout in seconds (default 660).
+    output_format : str
+        ``raw_generation`` (default) or ``markdown``, selected by the pipeline.
     """
 
     COST_PER_PAGE_USD = 0.0015
@@ -278,14 +280,34 @@ class CohereParseProvider(Provider):
     def __init__(self, provider_name: str, base_config: dict[str, Any] | None = None):
         super().__init__(provider_name, base_config)
 
-        api_key = self.base_config.get("api_key") or os.getenv("COHERE_API_KEY")
-        if not api_key:
-            raise ProviderConfigError(
-                "Cohere API key required. You can get COHERE_API_KEY from https://dashboard.cohere.com/api-keys"
+        self._auth_mode = os.getenv("COHERE_AUTH_MODE", "api_key")
+        self._credential: Any = None
+        self._api_key = ""
+        if self._auth_mode == "api_key":
+            api_key = self.base_config.get("api_key") or os.getenv("COHERE_API_KEY")
+            if not api_key:
+                raise ProviderConfigError("Cohere API key required. Set COHERE_API_KEY.")
+            self._api_key = str(api_key)
+        elif self._auth_mode in {"default", "azure_cli"}:
+            if not os.getenv("COHERE_API_ENDPOINT"):
+                raise ProviderConfigError("COHERE_API_ENDPOINT is required for Entra authentication.")
+            try:
+                from azure.identity import AzureCliCredential, DefaultAzureCredential
+            except ImportError as e:
+                raise ProviderConfigError("Install parse-bench[cohere] for Entra authentication.") from e
+            self._credential = (
+                AzureCliCredential()
+                if self._auth_mode == "azure_cli"
+                else DefaultAzureCredential(exclude_managed_identity_credential=True)
             )
-        self._api_key: str = str(api_key)
-        self._base_url: str = self.base_config.get("base_url", _PRODUCTION_URL)
+        else:
+            raise ProviderConfigError("COHERE_AUTH_MODE must be 'api_key', 'default', or 'azure_cli'.")
+        self._base_url: str = os.getenv("COHERE_API_ENDPOINT") or self.base_config.get("base_url", _PRODUCTION_URL)
+        self._model_group = os.getenv("COHERE_MODEL_GROUP")
         self._model: str = self.base_config.get("model", "parse-v5.0")
+        self._output_format: str = self.base_config.get("output_format", "raw_generation")
+        if self._output_format not in {"raw_generation", "markdown"}:
+            raise ProviderConfigError("Cohere output_format must be 'raw_generation' or 'markdown'.")
         self._max_pages: int = self.base_config.get("max_pages", 50)
         self._timeout: int = self.base_config.get("timeout", 660)
         self._rate_limit_retries: int = self.base_config.get("rate_limit_retries", 6)
@@ -346,28 +368,36 @@ class CohereParseProvider(Provider):
     # ------------------------------------------------------------------
 
     def _parse_page(self, client: httpx.Client, image: Image.Image) -> tuple[str, dict[str, int]]:
-        """Call /v2/parse with output_format=raw_generation for a single page."""
+        """Call /v2/parse using the pipeline's output format for a single page."""
         payload = {
             "model": self._model,
             "document": {
                 "type": "image_url",
                 "image_url": self._to_data_uri(image),
             },
-            "output_format": "raw_generation",
+            "output_format": self._output_format,
         }
         headers = {
-            "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
             "X-Client-Name": "parse-bench",
         }
+        if self._model_group:
+            headers["azureml-model-group"] = self._model_group
 
         resp = None
         for attempt in range(self._rate_limit_retries + 1):
+            token = self._api_key
+            if self._credential is not None:
+                try:
+                    token = self._credential.get_token("https://ml.azure.com/.default").token
+                except Exception as e:
+                    raise ProviderConfigError("Cohere Entra authentication failed; check your Azure login.") from e
+            headers["Authorization"] = f"Bearer {token}"
             try:
                 resp = client.post(self._base_url, json=payload, headers=headers)
             except httpx.TimeoutException as e:
                 raise ProviderTransientError(f"Cohere parse request timed out: {e}") from e
-            except httpx.ConnectError as e:
+            except httpx.TransportError as e:
                 raise ProviderTransientError(f"Cohere parse connection error: {e}") from e
 
             if resp.status_code == 429 or resp.status_code >= 500:
@@ -399,14 +429,18 @@ class CohereParseProvider(Provider):
 
         try:
             body = resp.json()
-            pages = body.get("pages", [])
-            text = pages[0].get("raw_generation", "") if pages else ""
-        except (ValueError, KeyError, TypeError, IndexError) as e:
-            raise ProviderPermanentError(f"Unexpected Cohere parse response shape: {resp.text[:300]}") from e
+            page = body["pages"][0]
+            text = page["markdown"]["content"] if self._output_format == "markdown" else page["raw_generation"]
+            if not isinstance(text, str):
+                raise TypeError("Page text must be a string")
+            billed = (body.get("meta") or {}).get("billed_units") or {}
+            pages_billed = int(billed.get("pages", 0))
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
+            raise ProviderPermanentError(
+                "Unexpected Cohere parse response shape: missing or invalid page content."
+            ) from e
 
-        meta = body.get("meta", {})
-        billed = meta.get("billed_units", {})
-        return text, {"pages_billed": int(billed.get("pages", 0))}
+        return text, {"pages_billed": pages_billed}
 
     # ------------------------------------------------------------------
     # Provider interface
@@ -424,6 +458,8 @@ class CohereParseProvider(Provider):
 
         started_at = datetime.now()
         images = self._render_pages(source_path)
+        if not images:
+            raise ProviderPermanentError(f"No pages to parse: {source_path}")
 
         pages: list[dict[str, Any]] = []
         total_pages_billed = 0
@@ -446,9 +482,18 @@ class CohereParseProvider(Provider):
             "num_pages": pages_processed,
             "model": self._model,
             "pages_billed": total_pages_billed,
-            "cost_usd": pages_processed * self.COST_PER_PAGE_USD,
-            "cost_per_page_usd": self.COST_PER_PAGE_USD,
+            "_config": {
+                "model": self._model,
+                "output_format": self._output_format,
+                "endpoint": self._base_url,
+                "model_group": self._model_group,
+                "auth_mode": self._auth_mode,
+                "pdf_dpi": 150,
+            },
         }
+        if self._base_url == _PRODUCTION_URL:
+            raw_output["cost_usd"] = pages_processed * self.COST_PER_PAGE_USD
+            raw_output["cost_per_page_usd"] = self.COST_PER_PAGE_USD
 
         return RawInferenceResult(
             request=request,
@@ -474,7 +519,10 @@ class CohereParseProvider(Provider):
             raw_text = str(page_data.get("markdown", "") or "")
             img_size = tuple(page_data.get("image_size") or (0, 0))
 
-            markdown, layout_items = _extract_markdown_and_layout(raw_text, img_size)
+            if raw_result.raw_output.get("_config", {}).get("output_format") == "markdown":
+                markdown, layout_items = raw_text, []
+            else:
+                markdown, layout_items = _extract_markdown_and_layout(raw_text, img_size)
 
             pages.append(PageIR(page_index=page_index, markdown=markdown))
             page_markdowns.append(markdown)

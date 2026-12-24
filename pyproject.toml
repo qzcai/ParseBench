@@ -53,6 +53,7 @@ dependencies = [
 upstage = ["httpx>=0.28.0", "pillow>=10.0.0"]
 runners = [
     "anthropic>=0.77.1",
+    "azure-identity>=1.19.0",
     "azure-ai-contentunderstanding>=1.1.0",
     "azure-ai-documentintelligence>=1.0.0",
     "boto3>=1.34.0",
@@ -90,6 +91,7 @@ datalab = ["datalab-python-sdk"]
 landingai = ["landingai-ade>=1.4.0"]
 unstructured = ["unstructured-client>=0.26.0"]
 chunkr = ["chunkr-ai>=0.0.43"]
+cohere = ["httpx>=0.28.0", "pillow>=10.0.0", "pymupdf>=1.24.0", "azure-identity>=1.19.0"]
 extend = ["extend-ai>=1.16.0"]
 docling = ["docling-core>=2.71.0", "httpx>=0.28.0"]
 anyformat = ["httpx>=0.28.0"]

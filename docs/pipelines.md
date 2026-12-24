@@ -24,6 +24,35 @@ cp .env.example .env
 
 ## Cloud API Pipelines
 
+### Cohere Parse
+
+`cohere_parse_v5` retains the raw-generation workflow. The separate
+`cohere_parse_v5_markdown` pipeline requests `output_format: "markdown"` from
+`parse-v5.0`. Both accept PDFs (rendered upstream at 150 DPI to PNG page images)
+and native images. Markdown pipe tables are converted to HTML for evaluation.
+The Markdown pipeline does not manufacture layout coordinates.
+
+For Azure ML-hosted deployments, install `--extra cohere` and configure:
+
+```dotenv
+COHERE_API_ENDPOINT=https://<deployment>.<region>.inference.ml.azure.com/v2/parse
+COHERE_MODEL_GROUP=<model-group>
+COHERE_AUTH_MODE=default
+```
+
+`default` uses `DefaultAzureCredential(exclude_managed_identity_credential=True)`
+with scope `https://ml.azure.com/.default`, so a VM's identity does not shadow a
+developer login. `azure_cli` uses `AzureCliCredential` explicitly. Tokens are
+obtained for each request/retry and never stored in results. The default without
+`COHERE_AUTH_MODE` remains `api_key`, using `COHERE_API_KEY` and the public API.
+The endpoint is a complete parse URL; the optional model group is sent as the
+`azureml-model-group` header. Azure deployment pricing is not inferred from
+public API prices.
+
+```bash
+uv run parse-bench run cohere_parse_v5_markdown --test --max_concurrent 2
+```
+
 These pipelines use hosted APIs. You only need an API key in your `.env` file.
 
 **Bold** pipelines are baselines evaluated in the [ParseBench paper](https://arxiv.org/abs/2604.08538). The name used in the paper is shown in parentheses.
